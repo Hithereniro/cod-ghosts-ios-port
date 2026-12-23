@@ -1,9 +1,8 @@
 name: iOS build (GhostLog build 6)
 
-# Public build probe (Intel Mac runner: arm64 pool never acquired a runner) for Hamza's Ghosts log-system IPA.
-# It uses no game data, no generated code, and no signing secrets.
-# It goes as far as the established build path allows without those,
-# then fails plainly at the exact missing dependency.
+# Bazomba fix: GitHub-hosted macos-15 runner, Xcode selected in workflow,
+# unsigned build, IPA uploaded as artifact. No self-hosted labels.
+# No game data, generated code, or signing secrets are used or uploaded.
 
 on:
   workflow_dispatch:
@@ -15,15 +14,29 @@ permissions:
 
 jobs:
   ios-build:
-    runs-on: macos-15-intel
-    timeout-minutes: 30
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CODE_SIGNING_ALLOWED: "NO"
+      CODE_SIGNING_REQUIRED: "NO"
+      CODE_SIGN_IDENTITY: ""
     steps:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Print toolchain versions
+      - name: Select Xcode 26.2 (or newest installed)
         run: |
           set -x
+          ls -d /Applications/Xcode*.app || true
+          if [ -d /Applications/Xcode_26.2.app ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer
+          else
+            NEWEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+            echo "Xcode_26.2.app not present, using newest: $NEWEST"
+            echo "DEVELOPER_DIR=$NEWEST/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$NEWEST/Contents/Developer"
+          fi
           uname -m
           sw_vers
           xcodebuild -version
@@ -31,20 +44,13 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           cmake --version
           ninja --version || true
-          python3 --version
 
-      - name: Inspect build scripts and required dependencies
+      - name: Inspect dependencies (private ones stay out of git)
         run: |
-          set -x
-          ls -la
-          sed -n '76,165p' README.md
-          echo "--- metal-driver/build-ios.sh ---"
-          cat metal-driver/build-ios.sh
-          echo "--- dependency check (all must stay out of git) ---"
           for p in local/rexglue-sdk local/rexglue-source local/xenios-gpu \
                    local/generated local/input/default.xex; do
             if [ -e "$p" ]; then echo "present: $p"; else echo "MISSING: $p"; fi
-          done
+          done | tee dependency-check.log
 
       - name: Compile GhostLog header for iOS arm64 (syntax only)
         run: |
@@ -55,17 +61,71 @@ jobs:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos clang++ -std=c++23 -arch arm64 \
             -isysroot "$SDK" -miphoneos-version-min=18.0 \
-            -I. -fsyntax-only /tmp/ghostlog_check.cpp
+            -I. -fsyntax-only /tmp/ghostlog_check.cpp 2>&1 | tee ghostlog-compile.log
           echo "GhostLog header compiles for iphoneos arm64."
 
-      - name: Attempt established iOS app configure (expected to stop at missing private dependencies)
+      - name: Build unsigned (established iOS CMake path)
+        id: build
         run: |
-          set -x
-          cmake -S ios-app -B local/build-ios -G Ninja \
-            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
-            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_RECOMP_OPTIMIZATION=O1 \
-            -DREXGLUE_SDK="$PWD/local/rexglue-sdk" \
-            -DREXGLUE_IOS_SOURCE="$PWD/local/rexglue-source" \
-            -DCODGHOSTS_METAL_DRIVER="$PWD/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib"
-          cmake --build local/build-ios --parallel 8
+          set +e
+          {
+            cmake -S ios-app -B local/build-ios -G Ninja \
+              -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+              -DCMAKE_BUILD_TYPE=Release -DREXGLUE_RECOMP_OPTIMIZATION=O1 \
+              -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+              -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+              -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY="" \
+              -DREXGLUE_SDK="$PWD/local/rexglue-sdk" \
+              -DREXGLUE_IOS_SOURCE="$PWD/local/rexglue-source" \
+              -DCODGHOSTS_METAL_DRIVER="$PWD/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib" \
+            && cmake --build local/build-ios --parallel 8
+          } 2>&1 | tee build.log
+          exit 0
+
+      - name: Package unsigned IPA if .app was produced
+        id: package
+        run: |
+          APP=$(find local/build-ios -maxdepth 4 -name "*.app" -type d 2>/dev/null | head -1)
+          if [ -n "$APP" ]; then
+            echo "Found app: $APP"
+            rm -rf Payload Ghosts-GhostLog-build6-unsigned.ipa
+            mkdir Payload
+            cp -R "$APP" Payload/
+            zip -qry Ghosts-GhostLog-build6-unsigned.ipa Payload
+            ls -lh Ghosts-GhostLog-build6-unsigned.ipa
+            echo "ipa=Ghosts-GhostLog-build6-unsigned.ipa" >> "$GITHUB_OUTPUT"
+          else
+            echo "No .app produced; no IPA packaged (not faking one)."
+            echo "ipa=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload unsigned IPA artifact
+        if: steps.package.outputs.ipa != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ghosts-GhostLog-build6-unsigned-ipa
+          path: Ghosts-GhostLog-build6-unsigned.ipa
+
+      - name: Upload build logs artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ghosts-GhostLog-build6-build-logs
+          path: |
+            build.log
+            ghostlog-compile.log
+            dependency-check.log
+          if-no-files-found: ignore
+
+      - name: Verdict
+        run: |
+          if [ -n "${{ steps.package.outputs.ipa }}" ]; then
+            echo "PASS unsigned IPA produced: ${{ steps.package.outputs.ipa }}"
+          else
+            echo "FAIL no IPA. Exact blocker from build.log:"
+            tail -40 build.log || true
+            echo "Missing private dependencies:"
+            cat dependency-check.log || true
+            exit 1
+          fi
