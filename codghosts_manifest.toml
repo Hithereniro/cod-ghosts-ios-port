@@ -1,0 +1,36 @@
+template_dir = "templates"
+
+[project]
+name = "codghosts"
+sdk_version = "0.13.1"
+game_root = "input"
+
+[entrypoint]
+file_path = "input/default.xex"
+out_directory_path = "generated/default"
+# C runtime setjmp/longjmp (default.xex 0.0.0.5), found by their register save and restore
+# (std r13,152(r3) / ld r13,152(r7)) before the first run; the script VM recovers from errors
+# with them.
+setjmp_address = 0x826404E0
+longjmp_address = 0x82643300
+
+# Three jump tables in one decoder that ReXGlue 0.13.1 reads short. Each table sits directly after
+# its bctr and holds 11 entries, but the nearest compare on the index register is an equality test
+# (cmpwi r10,7 / bne), or belongs to another register, so codegen kept 8, 8 and 4 of them. Other
+# indexes ended in __builtin_trap(), and the code they lead to was not translated. The labels are
+# the table words read from the loaded image.
+
+[[entrypoint.switch_tables]]   # sub_82688660
+address = 0x82688718
+register = 19
+labels = [0x82688748, 0x82688770, 0x82688958, 0x82688B40, 0x82688D28, 0x82688F10, 0x826890F8, 0x826892E0, 0x826894C8, 0x826896FC, 0x82689930]
+
+[[entrypoint.switch_tables]]   # sub_8268AF48
+address = 0x8268B000
+register = 20
+labels = [0x8268B030, 0x8268B040, 0x8268B1CC, 0x8268B358, 0x8268B4E4, 0x8268B670, 0x8268B7FC, 0x8268B988, 0x8268BB14, 0x8268BCC4, 0x8268BE74]
+
+[[entrypoint.switch_tables]]   # sub_8268C5C0
+address = 0x8268C66C
+register = 10
+labels = [0x8268C69C, 0x8268C6B0, 0x8268C700, 0x8268C750, 0x8268C7A0, 0x8268C7F0, 0x8268C838, 0x8268C888, 0x8268C8D8, 0x8268C954, 0x8268C9D0]

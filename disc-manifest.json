@@ -1,0 +1,13 @@
+{
+  "title": "Call of Duty: Ghosts",
+  "title_id": "415608FC",
+  "version": "0.0.0.5",
+  "discs": {
+    "1": {
+      "media_id": "3CC5A411",
+      "executables": {
+        "default.xex": "3e6f27984e295394abb16d9e24662c73162ccc98c09161e5fcfa39a2c9c363f0"
+      }
+    }
+  }
+}

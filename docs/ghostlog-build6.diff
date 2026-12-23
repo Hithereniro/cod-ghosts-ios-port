@@ -1,0 +1,771 @@
+diff -ruN '--exclude=.git' repo/ios-app/Info.plist.in work/ios-app/Info.plist.in
+--- repo/ios-app/Info.plist.in	2026-12-23 02:41:44.351427565 +0000
++++ work/ios-app/Info.plist.in	2026-12-23 02:45:08.021229758 +0000
+@@ -18,7 +18,7 @@
+     <key>CFBundleShortVersionString</key>
+     <string>0.1.0</string>
+     <key>CFBundleVersion</key>
+-    <string>5</string>
++    <string>6</string>
+     <key>LSRequiresIPhoneOS</key>
+     <true/>
+     <key>MinimumOSVersion</key>
+diff -ruN '--exclude=.git' repo/ios-app/game_overlay.mm work/ios-app/game_overlay.mm
+--- repo/ios-app/game_overlay.mm	2026-12-23 02:41:44.351946305 +0000
++++ work/ios-app/game_overlay.mm	2026-12-23 02:45:01.956747324 +0000
+@@ -1,4 +1,5 @@
+ #import "game_overlay.h"
++#import "ghost_log.h"
+ #import "game_settings.h"
+ 
+ #include <algorithm>
+@@ -12,6 +13,8 @@
+ #include <rex/settings_registry.h>
+ 
+ #include <dlfcn.h>
++#include <format>
++#include <set>
+ 
+ extern "C" uint64_t ReXGpuBusyNanoseconds();
+ 
+@@ -313,6 +316,28 @@
+     _aim.movement = ^(CGPoint value) { [weakOverlay moveStick:SDL_GAMEPAD_AXIS_RIGHTX to:value]; };
+     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(clearControls)
+                                                 name:UIApplicationWillResignActiveNotification object:nil];
++    [[NSNotificationCenter defaultCenter]
++        addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil
++                usingBlock:^(NSNotification*) {
++                  ghostlog::Verdict("FAIL", "memory",
++                                    std::format("memory warning footprint_mb={:.0f} thermal={}",
++                                                MemoryMiB(),
++                                                int(NSProcessInfo.processInfo.thermalState)));
++                }];
++    [[NSNotificationCenter defaultCenter]
++        addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil
++                usingBlock:^(NSNotification*) {
++                  ghostlog::Verdict("ARMED", "thermal",
++                                    std::format("thermal state now {}",
++                                                int(NSProcessInfo.processInfo.thermalState)));
++                }];
++    [[NSNotificationCenter defaultCenter]
++        addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
++                usingBlock:^(NSNotification*) {
++                  ghostlog::Milestone("background-return");
++                }];
++    ghostlog::Verdict("ARMED", "control", "stick=Move first-move pending");
++    ghostlog::Verdict("ARMED", "control", "stick=Look first-move pending");
+     _lastCpu = -1.0;
+     [self refresh];
+   }
+@@ -335,6 +360,8 @@
+       forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+   _buttons[@(action)] = button;
+   [_controls addSubview:button];
++  ghostlog::Verdict("ARMED", "control",
++                    std::string("button=") + (title.UTF8String ?: "?") + " first-press pending");
+ }
+ 
+ - (UIButton*)toolbarButton:(NSString*)title action:(SEL)action {
+@@ -352,6 +379,7 @@
+ }
+ 
+ - (void)openSettings {
++  ghostlog::Milestone("pause-settings-open");
+   if (_settingsPanel) {
+     return;
+   }
+@@ -372,6 +400,7 @@
+ }
+ 
+ - (void)closeSettings {
++  ghostlog::Milestone("pause-settings-close");
+   [_settingsPanel removeFromSuperview];
+   _settingsPanel = nil;
+   [self updateTouchGamepad];
+@@ -387,6 +416,19 @@
+ 
+ - (void)layoutSubviews {
+   [super layoutSubviews];
++  {
++    static CGSize lastSize = CGSizeZero;
++    if (!CGSizeEqualToSize(lastSize, self.bounds.size) && self.bounds.size.width > 0) {
++      lastSize = self.bounds.size;
++      ghostlog::Verdict("PASS", "screen",
++                        std::format("overlay size={:.0f}x{:.0f} scale={:.1f} safe_top={:.0f} "
++                                    "safe_left={:.0f} safe_bottom={:.0f} safe_right={:.0f}",
++                                    self.bounds.size.width, self.bounds.size.height,
++                                    self.window.screen.scale ?: UIScreen.mainScreen.scale,
++                                    self.safeAreaInsets.top, self.safeAreaInsets.left,
++                                    self.safeAreaInsets.bottom, self.safeAreaInsets.right));
++    }
++  }
+   _controls.frame = self.bounds;
+   const CGRect safe = UIEdgeInsetsInsetRect(self.bounds, self.safeAreaInsets);
+   const CGFloat edge = std::clamp(CGRectGetWidth(safe) * 0.045, 20.0, 42.0);
+@@ -566,11 +608,18 @@
+   const auto progress = MetalFunction<bool (*)(uint64_t*, uint64_t*)>("RexMetalShaderPrebuildProgress");
+   uint64_t done = 0, total = 0;
+   if (!progress || !progress(&done, &total)) {
++    if (!_prebuildScreen.hidden) {
++      ghostlog::Verdict("PASS", "shader-prebuild",
++                        std::format("prebuild screen finished after {:.1f}s",
++                                    std::chrono::duration<double>(now - _prebuildStart).count()));
++      ghostlog::Milestone("guest-start-after-prebuild");
++    }
+     _prebuildScreen.hidden = YES;
+     return NO;
+   }
+   if (_prebuildScreen.hidden) {
+     _prebuildStart = now;
++    ghostlog::Milestone("shader-prebuild", "stored pipelines building at launch, before first draw");
+     _prebuildScreen.hidden = NO;
+     [self bringSubviewToFront:_prebuildScreen];
+   }
+@@ -589,6 +638,11 @@
+   const auto backlog = MetalFunction<uint64_t (*)()>("RexMetalShaderBacklog");
+   const uint64_t waiting = backlog ? backlog() : 0;
+   if (waiting) {
++    if (_shaderBanner.hidden) {
++      ghostlog::Verdict("ARMED", "shader-compile",
++                        std::format("backlog={} (new shader compiling; synchronous by default, "
++                                    "this can pause a frame)", waiting));
++    }
+     _lastShaderWork = now;
+     _shaderBanner.text = [NSString stringWithFormat:@"Building shaders · %llu", waiting];
+     _shaderBanner.hidden = NO;
+@@ -617,6 +671,14 @@
+ }
+ 
+ - (void)moveStick:(int)axis to:(CGPoint)value {
++  {
++    static std::set<int> seen;
++    if ((value.x != 0 || value.y != 0) && seen.insert(axis).second) {
++      ghostlog::Verdict("PASS", "control",
++                        std::string("stick=") +
++                            (axis == SDL_GAMEPAD_AXIS_LEFTX ? "Move" : "Look") + " first-move");
++    }
++  }
+   if (!_stick) {
+     return;
+   }
+@@ -640,6 +702,15 @@
+   if (_editingLayout) {
+     return;
+   }
++  {
++    static std::set<NSInteger> seen;
++    if (seen.insert(button.tag).second) {
++      ghostlog::Verdict("PASS", "control",
++                        std::string("button=") +
++                            ([button titleForState:UIControlStateNormal].UTF8String ?: "?") +
++                            " first-press");
++    }
++  }
+   button.backgroundColor = [UIColor colorWithWhite:0.44 alpha:0.72];
+   [self setAction:button.tag pressed:YES];
+ }
+@@ -670,12 +741,14 @@
+   }
+   if (!_stick) {
+     NSLog(@"Could not open the touch gamepad: %s", SDL_GetError());
++    ghostlog::Verdict("FAIL", "control", "touch gamepad could not open");
+     [self disconnectTouchGamepad];
+     return;
+   }
+   [self clearControls];
+   SDL_UpdateJoysticks();
+   NSLog(@"COD Ghosts touch gamepad connected");
++  ghostlog::Verdict("PASS", "control", "touch gamepad connected");
+ }
+ 
+ - (void)disconnectTouchGamepad {
+@@ -728,6 +801,7 @@
+       [self updateShaderBanner:now];
+     }
+     _lastGamepadCheck = now;
++    ghostlog::CheckBlackScreen();
+   }
+   if (now - _lastSample < 500ms) {
+     return;
+@@ -748,6 +822,16 @@
+   _lastSample = now;
+   _lastCpu = cpu;
+   _lastGpu = gpu;
++  {
++    static Clock::time_point lastHeartbeat{};
++    if (now - lastHeartbeat >= 5s) {
++      lastHeartbeat = now;
++      ghostlog::Heartbeat(std::format(
++          "fps={:.1f} cpu_pct={:.0f} gpu_pct={:.0f} ram_mb={:.0f} thermal={} size={:.0f}x{:.0f}",
++          frame.fps, cpuPercent, gpuPercent, memory, int(process.thermalState),
++          self.bounds.size.width, self.bounds.size.height));
++    }
++  }
+ }
+ 
+ - (void)disconnect {
+diff -ruN '--exclude=.git' repo/ios-app/ghost_log.h work/ios-app/ghost_log.h
+--- repo/ios-app/ghost_log.h	1970-01-01 00:00:00.000000000 +0000
++++ work/ios-app/ghost_log.h	2026-12-23 02:45:10.984385282 +0000
+@@ -0,0 +1,333 @@
++// GhostLog: cheap, fail-safe, logging-only diagnostics for the COD Ghosts iOS port.
++//
++// Purpose: pinpoint black screens, lag/hitches, performance drops and crashes on Hamza's
++// iPhone 11 Pro without changing any game behaviour, layout, quality, resolution or shader
++// timing. Every verdict line carries build + session and one of PASS / FAIL / ARMED.
++//
++// Retrieval: Documents/ghosts-logs/ghostlog-<session>.txt inside the app container.
++// Info.plist already sets UIFileSharingEnabled, so Hamza can copy it out with the Files app
++// (On My iPhone -> COD Ghosts -> ghosts-logs) or Finder file sharing. No network, no new
++// permissions. If the file cannot be opened, logging silently disables itself and the game
++// runs exactly as before.
++//
++// Cost: verdicts/milestones are rare and flushed. Frames are only counted in memory; a summary
++// line is written every 300 frames and a hitch line only past 50/100/250 ms thresholds
++// (50 ms hitches are counted, not each logged). No per-frame file I/O, no pixel readback.
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <csignal>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <algorithm>
++#include <string>
++#include <vector>
++
++#include <dirent.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace ghostlog {
++
++inline constexpr const char* kLogBuild = "6";        // matches CFBundleVersion in Info.plist.in
++inline constexpr uint64_t kMaxLogBytes = 8ull << 20; // hard cap per session file
++inline constexpr int kKeepSessions = 10;             // rotate only our own ghostlog-*.txt files
++
++namespace detail {
++inline std::atomic<int> g_fd{-1};
++inline std::atomic<uint64_t> g_bytes{0};
++inline std::atomic<uint64_t> g_frames{0};
++inline std::atomic<uint64_t> g_presents{0};
++inline std::atomic<int64_t> g_last_present_ms{0};
++inline std::atomic<bool> g_clean_exit{false};
++inline char g_session[64] = "unknown";
++inline char g_path[1024] = "";
++inline char g_marker_path[1024] = "";
++inline char g_last_milestone[160] = "none";
++inline std::chrono::steady_clock::time_point g_start = std::chrono::steady_clock::now();
++
++inline int64_t NowMs() {
++  return std::chrono::duration_cast<std::chrono::milliseconds>(
++             std::chrono::steady_clock::now() - g_start)
++      .count();
++}
++
++inline void CopyFixed(char* dst, size_t cap, const char* src) {
++  if (!src) src = "";
++  std::strncpy(dst, src, cap - 1);
++  dst[cap - 1] = '\0';
++}
++
++// One write() per line: safe to call from any thread, and the only thing the signal
++// handler below is allowed to do. Never throws, never blocks on a lock.
++inline void WriteLine(const char* verdict, const char* area, const std::string& detail) {
++  const int fd = g_fd.load(std::memory_order_relaxed);
++  char head[512];
++  const int n = std::snprintf(head, sizeof(head),
++                              "GHOSTLOG %s build=%s session=%s t=%lldms area=%s last=%s frames=%llu presents=%llu ",
++                              verdict, kLogBuild, g_session, (long long)NowMs(), area,
++                              g_last_milestone,
++                              (unsigned long long)g_frames.load(std::memory_order_relaxed),
++                              (unsigned long long)g_presents.load(std::memory_order_relaxed));
++  if (n <= 0) return;
++  std::string line(head, std::min<size_t>(size_t(n), sizeof(head) - 1));
++  line += detail;
++  line += '\n';
++  if (fd >= 0) {
++    if (g_bytes.load(std::memory_order_relaxed) < kMaxLogBytes ||
++        std::strcmp(verdict, "FAIL") == 0) {
++      const ssize_t written = ::write(fd, line.data(), line.size());
++      if (written > 0) g_bytes.fetch_add(uint64_t(written), std::memory_order_relaxed);
++    }
++  }
++  // Mirror to the console log too; cheap at verdict rates and visible in Console.app.
++  std::fwrite(line.data(), 1, line.size(), stderr);
++}
++
++inline void WriteMarker(const char* state) {
++  if (!g_marker_path[0]) return;
++  const int fd = ::open(g_marker_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
++  if (fd < 0) return;
++  char buf[512];
++  const int n = std::snprintf(buf, sizeof(buf),
++                              "state=%s build=%s session=%s last=%s frames=%llu presents=%llu t=%lldms\n",
++                              state, kLogBuild, g_session, g_last_milestone,
++                              (unsigned long long)g_frames.load(std::memory_order_relaxed),
++                              (unsigned long long)g_presents.load(std::memory_order_relaxed),
++                              (long long)NowMs());
++  if (n > 0) {
++    const ssize_t ignored = ::write(fd, buf, size_t(n));
++    (void)ignored;
++  }
++  ::close(fd);
++}
++
++inline void SignalHandler(int signal_number) {
++  // Async-signal-safe only: fixed buffers, snprintf into stack, one write(), then die
++  // with the original signal so crash reporting still sees the real cause.
++  const int fd = g_fd.load(std::memory_order_relaxed);
++  if (fd >= 0) {
++    char buf[512];
++    const int n = std::snprintf(
++        buf, sizeof(buf),
++        "GHOSTLOG FAIL build=%s session=%s area=crash signal=%d last=%s frames=%llu presents=%llu\n",
++        kLogBuild, g_session, signal_number, g_last_milestone,
++        (unsigned long long)g_frames.load(std::memory_order_relaxed),
++        (unsigned long long)g_presents.load(std::memory_order_relaxed));
++    if (n > 0) {
++      const ssize_t ignored = ::write(fd, buf, size_t(n));
++      (void)ignored;
++    }
++    ::fsync(fd);
++  }
++  std::signal(signal_number, SIG_DFL);
++  std::raise(signal_number);
++}
++
++inline std::string ReadWholeFile(const char* path) {
++  const int fd = ::open(path, O_RDONLY);
++  if (fd < 0) return {};
++  char buf[1024];
++  const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
++  ::close(fd);
++  if (n <= 0) return {};
++  buf[n] = '\0';
++  return std::string(buf, size_t(n));
++}
++
++inline void RotateOldSessions(const std::string& folder) {
++  // Bounded rotation of ONLY our own ghostlog-*.txt files, newest kKeepSessions kept
++  // (session names start with a unix timestamp, so name order is age order).
++  DIR* dir = ::opendir(folder.c_str());
++  if (!dir) return;
++  std::vector<std::string> names;
++  while (const dirent* entry = ::readdir(dir)) {
++    const std::string name(entry->d_name);
++    if (name.rfind("ghostlog-", 0) == 0 && name.size() > 4 &&
++        name.compare(name.size() - 4, 4, ".txt") == 0) {
++      names.push_back(name);
++    }
++  }
++  ::closedir(dir);
++  std::sort(names.begin(), names.end());
++  while (int(names.size()) > kKeepSessions) {
++    ::unlink((folder + "/" + names.front()).c_str());
++    names.erase(names.begin());
++  }
++}
++}  // namespace detail
++
++inline const char* Session() { return detail::g_session; }
++inline const char* Path() { return detail::g_path; }
++inline uint64_t Frames() { return detail::g_frames.load(std::memory_order_relaxed); }
++inline uint64_t Presents() { return detail::g_presents.load(std::memory_order_relaxed); }
++inline const char* LastMilestone() { return detail::g_last_milestone; }
++
++inline void Verdict(const char* verdict, const char* area, const std::string& detail_text) {
++  detail::WriteLine(verdict, area, detail_text);
++}
++
++// A screen/phase transition: ARMED until a presented frame proves it drew (see Present()).
++inline void Milestone(const char* name, const std::string& detail_text = "") {
++  detail::CopyFixed(detail::g_last_milestone, sizeof(detail::g_last_milestone), name);
++  detail::WriteLine("ARMED", "screen", std::string("milestone=") + name + " " + detail_text);
++  detail::WriteMarker("alive");
++}
++
++inline void Heartbeat(const std::string& detail_text) {
++  detail::WriteLine("ARMED", "heartbeat", detail_text);
++  detail::WriteMarker("alive");
++}
++
++// Called by the Metal driver on guest output refresh (present path). First present after a
++// milestone is the PASS that the screen drew; silence after ARMED pinpoints a black screen.
++inline void Present() {
++  const uint64_t count = detail::g_presents.fetch_add(1, std::memory_order_relaxed) + 1;
++  detail::g_last_present_ms.store(detail::NowMs(), std::memory_order_relaxed);
++  if (count == 1) {
++    detail::WriteLine("PASS", "screen", "first-presented-frame");
++    detail::WriteMarker("alive");
++  }
++}
++
++// Called once per host frame from the app loop. Counts only; writes on hitches/summaries.
++inline void Frame(double frame_ms) {
++  static std::atomic<uint64_t> window_frames{0};
++  static std::atomic<uint64_t> window_over50{0};
++  static std::atomic<uint64_t> window_over100{0};
++  static std::atomic<uint64_t> window_over250{0};
++  static double window_total_ms = 0.0;   // app-loop thread only
++  static double window_worst_ms = 0.0;   // app-loop thread only
++  static int64_t last_hitch_log_ms = -100000;
++  const uint64_t frame = detail::g_frames.fetch_add(1, std::memory_order_relaxed) + 1;
++  if (frame == 1) {
++    detail::WriteLine("PASS", "screen", "first-host-frame");
++  }
++  window_frames.fetch_add(1, std::memory_order_relaxed);
++  window_total_ms += frame_ms;
++  if (frame_ms > window_worst_ms) window_worst_ms = frame_ms;
++  if (frame_ms > 50.0) window_over50.fetch_add(1, std::memory_order_relaxed);
++  if (frame_ms > 100.0) window_over100.fetch_add(1, std::memory_order_relaxed);
++  if (frame_ms > 250.0) window_over250.fetch_add(1, std::memory_order_relaxed);
++  const int64_t now = detail::NowMs();
++  if (frame_ms > 250.0 || (frame_ms > 100.0 && now - last_hitch_log_ms >= 1000)) {
++    last_hitch_log_ms = now;
++    char buf[256];
++    std::snprintf(buf, sizeof(buf), "hitch frame_ms=%.1f threshold=%s", frame_ms,
++                  frame_ms > 250.0 ? ">250" : ">100");
++    detail::WriteLine("FAIL", "lag", buf);
++    detail::WriteMarker("alive");
++  }
++  if (window_frames.load(std::memory_order_relaxed) >= 300) {
++    const uint64_t n = window_frames.exchange(0, std::memory_order_relaxed);
++    char buf[384];
++    std::snprintf(buf, sizeof(buf),
++                  "window_frames=%llu avg_frame_ms=%.2f worst_frame_ms=%.1f over50=%llu over100=%llu over250=%llu",
++                  (unsigned long long)n, n ? window_total_ms / double(n) : 0.0, window_worst_ms,
++                  (unsigned long long)window_over50.exchange(0, std::memory_order_relaxed),
++                  (unsigned long long)window_over100.exchange(0, std::memory_order_relaxed),
++                  (unsigned long long)window_over250.exchange(0, std::memory_order_relaxed));
++    detail::WriteLine("PASS", "performance", buf);
++    detail::WriteMarker("alive");
++    window_total_ms = 0.0;
++    window_worst_ms = 0.0;
++  }
++}
++
++// Black-screen watchdog check, called from the already-running 100 ms overlay refresh:
++// if a milestone is ARMED and no present has happened for a bounded window, say so once
++// per milestone. Presents continuing is reported by the performance windows above.
++inline void CheckBlackScreen() {
++  static char reported_for[160] = "";
++  static int64_t milestone_armed_ms = 0;
++  static char armed_name[160] = "";
++  if (std::strcmp(armed_name, detail::g_last_milestone) != 0) {
++    detail::CopyFixed(armed_name, sizeof(armed_name), detail::g_last_milestone);
++    milestone_armed_ms = detail::NowMs();
++    reported_for[0] = '\0';
++    return;
++  }
++  const int64_t now = detail::NowMs();
++  const int64_t last_present = detail::g_last_present_ms.load(std::memory_order_relaxed);
++  if (now - milestone_armed_ms > 10000 && now - last_present > 10000 &&
++      std::strcmp(reported_for, armed_name) != 0) {
++    detail::CopyFixed(reported_for, sizeof(reported_for), armed_name);
++    char buf[384];
++    std::snprintf(buf, sizeof(buf),
++                  "no-present-for-10s milestone=%s last_present_t=%lldms (black-screen suspect; "
++                  "guest screen name is not exposed to the shell, last milestone is the pinpoint)",
++                  armed_name, (long long)last_present);
++    detail::WriteLine("FAIL", "black-screen", buf);
++    detail::WriteMarker("alive");
++  }
++}
++
++inline void CrashNote(const std::string& detail_text) {
++  detail::WriteLine("FAIL", "crash", detail_text);
++  const int fd = detail::g_fd.load(std::memory_order_relaxed);
++  if (fd >= 0) ::fsync(fd);
++  detail::WriteMarker("crashed");
++}
++
++inline void CleanExit() {
++  detail::g_clean_exit.store(true, std::memory_order_relaxed);
++  detail::WriteLine("PASS", "lifecycle", "clean-exit");
++  detail::WriteMarker("clean");
++}
++
++// documents_path: app Documents directory. Safe to call once, early in main().
++// Also honoured by the Metal driver dylib through the environment set here, so app and
++// driver lines share one session and one file.
++inline void Init(const char* documents_path) {
++  using namespace detail;
++  if (g_fd.load(std::memory_order_relaxed) >= 0) return;
++  const char* env_path = std::getenv("GHOSTLOG_PATH");
++  const char* env_session = std::getenv("GHOSTLOG_SESSION");
++  std::string folder;
++  if (env_path && *env_path) {
++    CopyFixed(g_path, sizeof(g_path), env_path);
++    if (env_session && *env_session) CopyFixed(g_session, sizeof(g_session), env_session);
++    const std::string p(g_path);
++    const size_t slash = p.find_last_of('/');
++    folder = slash == std::string::npos ? "." : p.substr(0, slash);
++  } else {
++    if (!documents_path || !*documents_path) return;  // fail-safe: no logging, game unchanged
++    folder = std::string(documents_path) + "/ghosts-logs";
++    ::mkdir(folder.c_str(), 0755);
++    std::snprintf(g_session, sizeof(g_session), "%lld-%d", (long long)std::time(nullptr),
++                  int(::getpid()));
++    std::snprintf(g_path, sizeof(g_path), "%s/ghostlog-%s.txt", folder.c_str(), g_session);
++    ::setenv("GHOSTLOG_PATH", g_path, 1);
++    ::setenv("GHOSTLOG_SESSION", g_session, 1);
++  }
++  std::snprintf(g_marker_path, sizeof(g_marker_path), "%s/last-session.txt", folder.c_str());
++  const bool joining_existing_session = env_path && *env_path;
++  const std::string previous = joining_existing_session ? std::string() : ReadWholeFile(g_marker_path);
++  const int fd = ::open(g_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
++  if (fd < 0) return;  // fail-safe
++  g_fd.store(fd, std::memory_order_relaxed);
++  for (int sig : {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP}) {
++    std::signal(sig, &SignalHandler);
++  }
++  if (joining_existing_session) {
++    WriteLine("ARMED", "launch", "joined existing GhostLog session (driver dylib)");
++  } else if (!previous.empty()) {
++    const bool clean = previous.find("state=clean") != std::string::npos;
++    WriteLine(clean ? "PASS" : "FAIL", "previous-session",
++              std::string(clean ? "previous session ended cleanly: "
++                                : "previous session did NOT end cleanly (crash/kill/jetsam suspect): ") +
++                  previous.substr(0, previous.find('\n')));
++  } else {
++    WriteLine("ARMED", "previous-session", "no previous session marker found");
++  }
++  WriteLine("ARMED", "launch", std::string("log file ") + g_path);
++  RotateOldSessions(folder);
++  WriteMarker("alive");
++}
++
++}  // namespace ghostlog
+diff -ruN '--exclude=.git' repo/ios-app/main.mm work/ios-app/main.mm
+--- repo/ios-app/main.mm	2026-12-23 02:41:44.352301038 +0000
++++ work/ios-app/main.mm	2026-12-23 02:44:54.336281695 +0000
+@@ -18,6 +18,7 @@
+ #include "renderer_options.h"
+ #include "shader_store_seed.h"
+ #include "game_overlay.h"
++#include "ghost_log.h"
+ #include "game_settings.h"
+ 
+ #include <SDL3/SDL_hints.h>
+@@ -36,9 +37,11 @@
+ 
+  protected:
+   rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
++    ghostlog::Milestone("title-launch", "install-content and shader-store seeding follow");
+     codghosts::InstallDiscContent(title, root.Get());
+     for (const std::string& line : g_shader_store_seeding) {
+       REXLOG_INFO("Shader store: {}", line);
++      ghostlog::Verdict("PASS", "shader-store", line);
+     }
+     return TitleApp::OnTitleLaunch(title);
+   }
+@@ -51,7 +54,14 @@
+       stringByAppendingPathComponent:@"librexgpu-xenos-metal.dylib"];
+   const char* choice = std::getenv("CODGHOSTS_GPU");
+   const bool vulkan = choice && std::string(choice) == "vulkan";
+-  if (!vulkan && [NSFileManager.defaultManager fileExistsAtPath:metal]) {
++  const bool metal_present = [NSFileManager.defaultManager fileExistsAtPath:metal];
++  ghostlog::Verdict(metal_present && !vulkan ? "PASS" : "ARMED", "graphics",
++                    std::string("metal_driver_bundled=") + (metal_present ? "yes" : "no") +
++                        " env_vulkan=" + (vulkan ? "yes" : "no") +
++                        (metal_present && !vulkan
++                             ? " selected=metal"
++                             : " selected=vulkan-moltenvk (untested path per README)"));
++  if (!vulkan && metal_present) {
+     settings.emplace_back("--gpu.driver=metal");
+     return;
+   }
+@@ -71,7 +81,33 @@
+     NSURL* documents = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
+                                                             inDomains:NSUserDomainMask].firstObject;
+     const char* path = documents.fileSystemRepresentation;
++    ghostlog::Init(path);
++    NSSetUncaughtExceptionHandler([](NSException* exception) {
++      ghostlog::CrashNote(std::string("uncaught exception ") +
++                          (exception.name.UTF8String ?: "?") + ": " +
++                          (exception.reason.UTF8String ?: "?"));
++    });
++    {
++      NSProcessInfo* process = NSProcessInfo.processInfo;
++      ghostlog::Verdict("ARMED", "device",
++                        std::format("system={} model={} cores={} memory_gb={:.1f} thermal={} "
++                                    "bundle={} version={} build={}",
++                                    process.operatingSystemVersionString.UTF8String ?: "?",
++                                    UIDevice.currentDevice.model.UTF8String ?: "?",
++                                    process.activeProcessorCount,
++                                    process.physicalMemory / 1073741824.0,
++                                    int(process.thermalState),
++                                    NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?",
++                                    [[NSBundle.mainBundle
++                                        objectForInfoDictionaryKey:@"CFBundleShortVersionString"]
++                                        description].UTF8String ?: "?",
++                                    [[NSBundle.mainBundle
++                                        objectForInfoDictionaryKey:@"CFBundleVersion"]
++                                        description].UTF8String ?: "?"));
++    }
++    ghostlog::Milestone("launch");
+     if (!path) {
++      ghostlog::Verdict("FAIL", "launch", "Documents directory not found");
+       NSLog(@"Call of Duty: Ghosts could not find the app's Documents directory.");
+       return 1;
+     }
+@@ -104,8 +140,10 @@
+                                     .count()));
+     }
+     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
++    ghostlog::Milestone("runtime-init");
+     CodghostsApp game;
+     if (game.Init(rex::CLIArgList::Parse(settings))) {
++      ghostlog::Verdict("PASS", "runtime-init", "game.Init returned true");
+       GameOverlay* overlay = nil;
+       if (const auto window = game.GetUI().GetNativeWindow();
+           window && window->type == rex::NativeWindow::Type::kUIKit) {
+@@ -113,11 +151,24 @@
+         overlay = [[GameOverlay alloc] initWithGraphics:game.GetGraphics()];
+         overlay.frame = uiWindow.bounds;
+         [uiWindow addSubview:overlay];
++        ghostlog::Verdict("PASS", "screen",
++                          std::format("overlay attached window={:.0f}x{:.0f} scale={:.1f}",
++                                      uiWindow.bounds.size.width, uiWindow.bounds.size.height,
++                                      uiWindow.screen.scale));
++      } else {
++        ghostlog::Verdict("FAIL", "screen", "no UIKit window for overlay");
+       }
++      ghostlog::Milestone("guest-start", "menu/loading/cutscene/mission are guest screens; "
++                                         "present+frame counters after this line pinpoint them");
+       if (game.LaunchTitle()) {
++        ghostlog::Verdict("PASS", "guest-start", "LaunchTitle returned true");
+         auto audioReport = std::chrono::steady_clock::now();
++        auto lastFrame = std::chrono::steady_clock::now();
+         uint64_t audioUnderruns = 0;
+         while (game.RunFrame()) {
++          const auto frameNow = std::chrono::steady_clock::now();
++          ghostlog::Frame(std::chrono::duration<double, std::milli>(frameNow - lastFrame).count());
++          lastFrame = frameNow;
+           @autoreleasepool {
+             [overlay refresh];
+           }
+@@ -135,9 +186,17 @@
+             audioReport = now;
+           }
+         }
++      } else {
++        ghostlog::Verdict("FAIL", "guest-start", "LaunchTitle returned false");
+       }
+       [overlay disconnect];
++    } else {
++      ghostlog::Verdict("FAIL", "runtime-init", "game.Init returned false");
+     }
+-    return game.Shutdown();
++    const int shutdown = game.Shutdown();
++    ghostlog::Verdict(shutdown == 0 ? "PASS" : "FAIL", "lifecycle",
++                      std::format("shutdown code {}", shutdown));
++    ghostlog::CleanExit();
++    return shutdown;
+   }
+ }
+diff -ruN '--exclude=.git' repo/metal-driver/metal_driver.mm work/metal-driver/metal_driver.mm
+--- repo/metal-driver/metal_driver.mm	2026-12-23 02:41:44.354371109 +0000
++++ work/metal-driver/metal_driver.mm	2026-12-23 02:45:08.020422044 +0000
+@@ -55,6 +55,7 @@
+ #include "xenia/ui/ui_drawer.h"
+ 
+ #include "imgui_overlay.h"
++#include "../ios-app/ghost_log.h"
+ #if TARGET_OS_IPHONE
+ #include "xenia/ui/ios/game/surface_ios.h"
+ #else
+@@ -351,6 +352,7 @@
+ }
+ 
+ void OnGuestOutputRefreshed() {
++  ghostlog::Present();  // first call logs PASS first-presented-frame; then counted only
+   // Only the renderer's command thread comes here.
+   // Every report says where the period's time went, so that a drop can be told apart: a few long
+   // frames (a hitch) from all frames slow (the GPU or the game not keeping up).
+@@ -389,6 +391,14 @@
+     // Shaders saved by earlier runs are rebuilt in the background after launch; until that is
+     // done, a draw can still wait on one of them.
+     const auto stored = xe::gpu::metal::SampleCompileActivity();
++    ghostlog::Verdict("PASS", "performance",
++                      fmt::format("guest_fps={:.1f} longest_ms={:.0f} over50={} gpu_busy_pct={:.0f} "
++                                  "compiles={} thermal={} shader_backlog={}",
++                                  seconds > 0.0 ? frames / seconds : 0.0, longest_ms, late_frames,
++                                  double(busy_ns - last_busy_ns) * 1e-9 * scale,
++                                  compiled - last_compiled,
++                                  int(NSProcessInfo.processInfo.thermalState),
++                                  stored.queued - stored.finished));
+     REXGPU_INFO("Metal: shader store holds {} pipelines; reload {} of {}{}; backlog {}",
+                 stored.storage_total, stored.storage_requests_done, stored.storage_requests,
+                 stored.storage_loading ? " (still loading)" : "", stored.queued - stored.finished);
+@@ -453,6 +463,8 @@
+   }
+ 
+   rex::Result<void> Initialize(rex::IDriverContext& context) override {
++    ghostlog::Init(nullptr);  // joins app session via GHOSTLOG_PATH env; no-op if unset
++    ghostlog::Verdict("ARMED", "graphics", "Metal driver Initialize");
+     context_ = &context;
+     current_ = this;
+     static std::once_flag logging_once;
+@@ -478,9 +490,15 @@
+     CAMetalLayer* layer = (__bridge CAMetalLayer*)window.layer;
+     if (window.type != rex::NativeWindow::Type::kUIKit || !layer ||
+         ![layer.delegate isKindOfClass:[UIView class]]) {
++      ghostlog::Verdict("FAIL", "black-screen",
++                        "Metal driver SetSurface: no UIKit window with a Metal layer");
+       return rex::Err(rex::ErrorCategory::kRuntime,
+                       "The Metal driver needs a UIKit window with a Metal view");
+     }
++    ghostlog::Verdict("PASS", "screen",
++                      fmt::format("Metal layer drawable={:.0f}x{:.0f} contents_scale={:.1f}",
++                                  layer.drawableSize.width, layer.drawableSize.height,
++                                  layer.contentsScale));
+     view_ = (UIView*)layer.delegate;
+     AnswerDrawableAspectRatio(view_);
+ #else
+@@ -498,8 +516,10 @@
+   rex::Result<void> AttachTitle(const rex::TitleInfo& info, rex::IPhysicalMemory& memory,
+                                 rex::IPhysicalWriteWatch& watch,
+                                 rex::IGuestInterrupts& interrupts) override {
++    ghostlog::Milestone("metal-attach-title", fmt::format("title_id={:08X}", info.title_id));
+     host_ = std::make_unique<Host>(info, memory, watch, interrupts);
+     if (!host_->IsValid()) {
++      ghostlog::Verdict("FAIL", "graphics", "guest physical memory is not mapped whole");
+       host_.reset();
+       return rex::Err(rex::ErrorCategory::kRuntime, "Guest physical memory is not mapped whole");
+     }
+@@ -517,6 +537,7 @@
+     // No app context: the presenter is made here, as nothing pumps the UI thread during attach.
+     if (XFAILED(graphics_system_->Setup(processor_.get(), kernel_state_.get(), nullptr,
+                                         window_ != nullptr))) {
++      ghostlog::Verdict("FAIL", "graphics", "Metal graphics system Setup failed");
+       DetachTitle();
+       return rex::Err(rex::ErrorCategory::kRuntime, "The Metal graphics system did not start");
+     }
+@@ -537,6 +558,11 @@
+           processor->InitializeShaderStorage(shader_root, title_id, true, [start] {
+             cvars::async_shader_compilation = g_async_after_prebuild;
+             g_prebuild_active.store(false, std::memory_order_relaxed);
++            ghostlog::Verdict("PASS", "shader-prebuild",
++                              fmt::format("stored shaders/pipelines prebuilt in {} ms at launch",
++                                          std::chrono::duration_cast<std::chrono::milliseconds>(
++                                              std::chrono::steady_clock::now() - start)
++                                              .count()));
+             REXGPU_INFO("Metal: stored shaders and pipelines prebuilt in {} ms",
+                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start)
+@@ -548,6 +574,9 @@
+       }
+     }
+ 
++    ghostlog::Verdict(graphics_system_->presenter() ? "PASS" : "FAIL", "screen",
++                      graphics_system_->presenter() ? "Metal presenter exists"
++                                                    : "Metal presenter missing (black-screen suspect)");
+     if (window_ && graphics_system_->presenter()) {
+       xe::ui::Presenter* presenter = graphics_system_->presenter();
+       RunOnUIThread([this, presenter] {
