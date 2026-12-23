@@ -1,6 +1,6 @@
 name: iOS build (GhostLog build 6)
 
-# Private build probe for Hamza's Ghosts log-system IPA.
+# Public build probe (Intel Mac runner: arm64 pool never acquired a runner) for Hamza's Ghosts log-system IPA.
 # It uses no game data, no generated code, and no signing secrets.
 # It goes as far as the established build path allows without those,
 # then fails plainly at the exact missing dependency.
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   ios-build:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - name: Check out
